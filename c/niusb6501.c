@@ -2,6 +2,8 @@
 #include <string.h>
 #include <errno.h>
 
+#include <libusb-1.0/libusb.h>
+
 #include "niusb6501.h"
 
 #define VENDOR_ID	0x3923
@@ -10,7 +12,8 @@
 #define EP_IN	0x81
 #define EP_OUT	0x01
 
-#define TIMEOUT 1000
+#define INTERFACE_NUMBER	0
+#define TIMEOUT			1000
 
 #define PACKET_HEADER_LEN	4
 #define DATA_HEADER_LEN		4
@@ -19,9 +22,9 @@
 #define BUFFER_TOO_SMALL	(-ENOSPC)
 
 #if 0
-#define DEBUG(args...) fprintf(stderr , ## args);
+#define DEBUG(...) fprintf(stderr, __VA_ARGS__)
 #else
-#define DEBUG(args...)
+#define DEBUG(...)
 #endif
 
 //#define DUMP_BUFFERS
@@ -31,12 +34,69 @@ void dump_buffer(size_t len, const void *buffer)
 {
         size_t i;
 
-        printf("%02x: ", len);
+        printf("%02zx: ", len);
         for(i = 0; i < len; i++)
                 printf("%02x ", ((unsigned char *) buffer)[i]);
         printf("\n");
 }
 #endif
+
+static libusb_context *ni_ctx = NULL;
+
+/*
+ * niusb6501_init
+ *
+ * DESCRIPTION:
+ * Initializes the library. Must be called before any other function.
+ *
+ * RETURNS:
+ * 0 on success
+ * <0 on error
+ */
+
+int niusb6501_init(void)
+{
+	if(ni_ctx)
+		return 0;
+	return libusb_init(&ni_ctx);
+}
+
+/*
+ * niusb6501_exit
+ *
+ * DESCRIPTION:
+ * Releases resources held by the library.
+ */
+
+void niusb6501_exit(void)
+{
+	if(ni_ctx)
+	{
+		libusb_exit(ni_ctx);
+		ni_ctx = NULL;
+	}
+}
+
+/*
+ * niusb6501_strerror
+ *
+ * DESCRIPTION:
+ * Returns a human-readable description for an error returned by any
+ * niusb6501_* function. Handles both library-defined errors and libusb
+ * errors.
+ */
+
+const char *niusb6501_strerror(int err)
+{
+	switch(err)
+	{
+		case 0:                return "Success";
+		case PROTOCOL_ERROR:   return "Protocol error";
+		case BUFFER_TOO_SMALL: return "Buffer too small";
+		case -EINVAL:          return "Invalid argument";
+		default:               return libusb_strerror(err);
+	}
+}
 
 int niusb6501_is_success(size_t len, const void *buffer)
 {
@@ -66,14 +126,16 @@ int niusb6501_packet_matches(size_t len, const void *buffer, size_t expect_len, 
 	return 1;
 }
 
-int niusb6501_send_request(struct usb_dev_handle *usb_handle, unsigned char cmd, size_t request_len, const void *request, size_t *result_len, void *result)
+int niusb6501_send_request(niusb6501_handle *handle, unsigned char cmd, size_t request_len, const void *request, size_t *result_len, void *result)
 {
+	libusb_device_handle *usb_handle = (libusb_device_handle *) handle;
 	unsigned char buffer[256];
+	int transferred;
 	int status;
 
 	if(request_len > 255-(PACKET_HEADER_LEN+DATA_HEADER_LEN))
 	{
-		DEBUG("request too long (%d > %d bytes)\n", request_len, 255-(PACKET_HEADER_LEN+DATA_HEADER_LEN));
+		DEBUG("request too long (%zu > %d bytes)\n", request_len, 255-(PACKET_HEADER_LEN+DATA_HEADER_LEN));
 		return -EINVAL;
 	}
 
@@ -93,36 +155,38 @@ int niusb6501_send_request(struct usb_dev_handle *usb_handle, unsigned char cmd,
 
 	/* send command */
 	DEBUG("send command\n");
-	status = usb_bulk_write(
+	status = libusb_bulk_transfer(
 		usb_handle,
 		EP_OUT,
-		(const char *)buffer,
+		buffer,
 		request_len+PACKET_HEADER_LEN+DATA_HEADER_LEN,
+		&transferred,
 		TIMEOUT
 	);
-	if(status < 0)
+	if(status != 0)
 		return status;
 
 	/* read result */
 	DEBUG("read result\n");
-	status = usb_bulk_read(
+	status = libusb_bulk_transfer(
 		usb_handle,
 		EP_IN,
-		(char *)buffer,
+		buffer,
 		sizeof buffer,
+		&transferred,
 		TIMEOUT
 	);
-	if(status < 0)
+	if(status != 0)
 		return status;
 #ifdef DUMP_BUFFERS
-	dump_buffer(status, buffer);
+	dump_buffer(transferred, buffer);
 #endif
-	if(status < PACKET_HEADER_LEN)
+	if(transferred < PACKET_HEADER_LEN)
 		return PROTOCOL_ERROR;
-	if(status-PACKET_HEADER_LEN > *result_len)
+	if((size_t)(transferred-PACKET_HEADER_LEN) > *result_len)
 		return BUFFER_TOO_SMALL;
-	*result_len = status-PACKET_HEADER_LEN;
-	memcpy(result, &buffer[PACKET_HEADER_LEN], status-PACKET_HEADER_LEN);
+	*result_len = transferred-PACKET_HEADER_LEN;
+	memcpy(result, &buffer[PACKET_HEADER_LEN], transferred-PACKET_HEADER_LEN);
 
 	return 0;
 }
@@ -131,10 +195,12 @@ int niusb6501_send_request(struct usb_dev_handle *usb_handle, unsigned char cmd,
  * niusb6501_list_devices
  *
  * DESCRIPTION:
- * Lists all NI USB-6501 devices found on the system.
+ * Lists all NI USB-6501 devices found on the system. Devices returned
+ * here must be released by passing them back to
+ * niusb6501_free_device_list.
  *
  * PARAMS:
- * devices	pointer to array of struct usb_device *, where the list
+ * devices	pointer to array of niusb6501_device *, where the list
  *		of devices will be stored
  * size		maximum number of entries in devices
  *
@@ -142,30 +208,58 @@ int niusb6501_send_request(struct usb_dev_handle *usb_handle, unsigned char cmd,
  * number of devices that have been detected
  */
 
-size_t niusb6501_list_devices(struct usb_device *devices[], size_t size)
+size_t niusb6501_list_devices(niusb6501_device *devices[], size_t size)
 {
-	struct usb_device *usb_dev;
-	struct usb_bus *usb_bus;
+	libusb_device **list;
+	ssize_t n, i;
 	size_t count = 0;
 
-	usb_init();
-	usb_find_busses();
-	usb_find_devices();
+	if(!ni_ctx)
+		return 0;
 
-	for(usb_bus = usb_busses; usb_bus; usb_bus = usb_bus->next)
+	n = libusb_get_device_list(ni_ctx, &list);
+	if(n < 0)
+		return 0;
+
+	for(i = 0; i < n; i++)
 	{
-		for(usb_dev = usb_bus->devices; usb_dev; usb_dev = usb_dev->next)
+		struct libusb_device_descriptor desc;
+		if(libusb_get_device_descriptor(list[i], &desc) != 0)
+			continue;
+		if(desc.idVendor == VENDOR_ID && desc.idProduct == PRODUCT_ID)
 		{
-			if ((usb_dev->descriptor.idVendor == VENDOR_ID) &&
-			    (usb_dev->descriptor.idProduct == PRODUCT_ID))
+			if(count < size)
 			{
-				if(count < size)
-					devices[count++] = usb_dev;
+				libusb_ref_device(list[i]);
+				devices[count++] = (niusb6501_device *) list[i];
 			}
 		}
 	}
 
+	/* unrefs every device in `list`; ones we kept were ref'd above */
+	libusb_free_device_list(list, 1);
 	return count;
+}
+
+/*
+ * niusb6501_free_device_list
+ *
+ * DESCRIPTION:
+ * Releases the references held on devices returned by
+ * niusb6501_list_devices.
+ */
+
+void niusb6501_free_device_list(niusb6501_device *devices[], size_t count)
+{
+	size_t i;
+	for(i = 0; i < count; i++)
+	{
+		if(devices[i])
+		{
+			libusb_unref_device((libusb_device *) devices[i]);
+			devices[i] = NULL;
+		}
+	}
 }
 
 /*
@@ -175,16 +269,34 @@ size_t niusb6501_list_devices(struct usb_device *devices[], size_t size)
  * Opens an NI USB-6501 device.
  *
  * PARAMS:
- * device	pointer to a struct usb_device
+ * device	pointer to a niusb6501_device
  *
  * RETURNS:
  * handle for the device on success
  * NULL on error
  */
 
-struct usb_dev_handle *niusb6501_open_device(struct usb_device *device)
+niusb6501_handle *niusb6501_open_device(niusb6501_device *device)
 {
-	return usb_open(device);
+	libusb_device_handle *handle;
+	int status;
+
+	status = libusb_open((libusb_device *) device, &handle);
+	if(status != 0)
+		return NULL;
+
+	/* On Linux a generic kernel driver may have grabbed the device.
+	   On macOS/Windows this is a no-op or returns NOT_SUPPORTED. */
+	libusb_set_auto_detach_kernel_driver(handle, 1);
+
+	status = libusb_claim_interface(handle, INTERFACE_NUMBER);
+	if(status != 0)
+	{
+		libusb_close(handle);
+		return NULL;
+	}
+
+	return (niusb6501_handle *) handle;
 }
 
 /*
@@ -201,9 +313,12 @@ struct usb_dev_handle *niusb6501_open_device(struct usb_device *device)
  * <0 on error
  */
 
-int niusb6501_close_device(struct usb_dev_handle *handle)
+int niusb6501_close_device(niusb6501_handle *handle)
 {
-	return usb_close(handle);
+	libusb_device_handle *h = (libusb_device_handle *) handle;
+	libusb_release_interface(h, INTERFACE_NUMBER);
+	libusb_close(h);
+	return 0;
 }
 
 /*
@@ -217,7 +332,7 @@ int niusb6501_close_device(struct usb_dev_handle *handle)
  * <0 on error
  */
 
-int niusb6501_start_counter(struct usb_dev_handle *handle)
+int niusb6501_start_counter(niusb6501_handle *handle)
 {
 	unsigned char result[8];
 	size_t result_len = sizeof result;
@@ -244,7 +359,7 @@ int niusb6501_start_counter(struct usb_dev_handle *handle)
  * <0 on error
  */
 
-int niusb6501_stop_counter(struct usb_dev_handle *handle)
+int niusb6501_stop_counter(niusb6501_handle *handle)
 {
 	unsigned char result[8];
 	size_t result_len = sizeof result;
@@ -275,7 +390,7 @@ int niusb6501_stop_counter(struct usb_dev_handle *handle)
  * <0 on error
  */
 
-int niusb6501_read_port(struct usb_dev_handle *handle, unsigned char port, unsigned char *value)
+int niusb6501_read_port(niusb6501_handle *handle, unsigned char port, unsigned char *value)
 {
 	unsigned char result[12];
 	size_t result_len = sizeof result;
@@ -310,7 +425,7 @@ int niusb6501_read_port(struct usb_dev_handle *handle, unsigned char port, unsig
  * <0 on error
  */
 
-int niusb6501_read_counter(struct usb_dev_handle *handle, unsigned long *value)
+int niusb6501_read_counter(niusb6501_handle *handle, unsigned long *value)
 {
 	unsigned char result[12];
 	size_t result_len = sizeof result;
@@ -345,7 +460,7 @@ int niusb6501_read_counter(struct usb_dev_handle *handle, unsigned long *value)
  * <0 on error
  */
 
-int niusb6501_write_port(struct usb_dev_handle *handle, unsigned char port, unsigned char value)
+int niusb6501_write_port(niusb6501_handle *handle, unsigned char port, unsigned char value)
 {
 	unsigned char result[8];
 	size_t result_len = sizeof result;
@@ -378,7 +493,7 @@ int niusb6501_write_port(struct usb_dev_handle *handle, unsigned char port, unsi
  * <0 on error
  */
 
-int niusb6501_write_counter(struct usb_dev_handle *handle, unsigned long value)
+int niusb6501_write_counter(niusb6501_handle *handle, unsigned long value)
 {
 	unsigned char result[8];
 	size_t result_len = sizeof result;
@@ -415,7 +530,7 @@ int niusb6501_write_counter(struct usb_dev_handle *handle, unsigned long value)
  * <0 on error
  */
 
-int niusb6501_set_io_mode(struct usb_dev_handle *handle, unsigned char port0, unsigned char port1, unsigned char port2)
+int niusb6501_set_io_mode(niusb6501_handle *handle, unsigned char port0, unsigned char port1, unsigned char port2)
 {
 	unsigned char result[8];
 	size_t result_len = sizeof result;
@@ -434,4 +549,3 @@ int niusb6501_set_io_mode(struct usb_dev_handle *handle, unsigned char port0, un
 		return PROTOCOL_ERROR;
 	return 0;
 }
-
