@@ -1,12 +1,10 @@
 #include <stdio.h>
-#include <usb.h>
 #include <string.h>
-#include <errno.h>
 #include <unistd.h>
 
 #include "niusb6501.h"
 
-void counter_demo(struct usb_dev_handle *handle)
+void counter_demo(niusb6501_handle *handle)
 {
 	niusb6501_write_counter(handle, 0);
 	niusb6501_start_counter(handle);
@@ -21,7 +19,7 @@ void counter_demo(struct usb_dev_handle *handle)
 		status = niusb6501_read_counter(handle, &value);
 		if(status)
 		{
-			fprintf(stderr, "error reading counter: %s\n", strerror(-status));
+			fprintf(stderr, "error reading counter: %s\n", niusb6501_strerror(status));
 			break;
 		}
 
@@ -42,7 +40,7 @@ void char_to_bin(unsigned char value, char *buffer)
 	buffer[8] = '\0';
 }
 
-void read_port_demo(struct usb_dev_handle *handle)
+void read_port_demo(niusb6501_handle *handle)
 {
 	niusb6501_set_io_mode(handle, 0x00, 0x00, 0x00);
 
@@ -58,19 +56,19 @@ void read_port_demo(struct usb_dev_handle *handle)
 		status = niusb6501_read_port(handle, 0, &p0);
 		if(status)
 		{
-			fprintf(stderr, "error read port 0: %s\n", strerror(-status));
+			fprintf(stderr, "error read port 0: %s\n", niusb6501_strerror(status));
 			break;
 		}
 		status = niusb6501_read_port(handle, 1, &p1);
 		if(status)
 		{
-			fprintf(stderr, "error read port 1: %s\n", strerror(-status));
+			fprintf(stderr, "error read port 1: %s\n", niusb6501_strerror(status));
 			break;
 		}
 		status = niusb6501_read_port(handle, 2, &p2);
 		if(status)
 		{
-			fprintf(stderr, "error read port 2: %s\n", strerror(-status));
+			fprintf(stderr, "error read port 2: %s\n", niusb6501_strerror(status));
 			break;
 		}
 
@@ -84,7 +82,7 @@ void read_port_demo(struct usb_dev_handle *handle)
 	}
 }
 
-void write_port_demo(struct usb_dev_handle *handle)
+void write_port_demo(niusb6501_handle *handle)
 {
 	unsigned long value = 0x000000ff;
 
@@ -106,19 +104,19 @@ void write_port_demo(struct usb_dev_handle *handle)
 		status = niusb6501_write_port(handle, 0, p0);
 		if(status)
 		{
-			fprintf(stderr, "error write port 0: %s\n", strerror(-status));
+			fprintf(stderr, "error write port 0: %s\n", niusb6501_strerror(status));
 			break;
 		}
 		status = niusb6501_write_port(handle, 1, p1);
 		if(status)
 		{
-			fprintf(stderr, "error write port 1: %s\n", strerror(-status));
+			fprintf(stderr, "error write port 1: %s\n", niusb6501_strerror(status));
 			break;
 		}
 		status = niusb6501_write_port(handle, 2, p2);
 		if(status)
 		{
-			fprintf(stderr, "error write port 2: %s\n", strerror(-status));
+			fprintf(stderr, "error write port 2: %s\n", niusb6501_strerror(status));
 			break;
 		}
 
@@ -149,9 +147,10 @@ void print_usage(const char *progname)
 
 int main(int argc, char **argv)
 {
-	struct usb_device *dev;
-	struct usb_dev_handle *handle;
+	niusb6501_device *dev;
+	niusb6501_handle *handle;
 	char mode = 'h';
+	int status;
 
 	if(argc == 2 && argv[1][0] == '-' && argv[1][1] && !argv[1][2])
 		mode = argv[1][1];
@@ -168,17 +167,27 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	status = niusb6501_init();
+	if(status != 0)
+	{
+		fprintf(stderr, "Unable to initialize: %s\n", niusb6501_strerror(status));
+		return 1;
+	}
+
 	if(niusb6501_list_devices(&dev, 1) != 1)
 	{
 		fprintf(stderr, "Device not found\n");
-		return ENODEV;
+		niusb6501_exit();
+		return 1;
 	}
 
 	handle = niusb6501_open_device(dev);
-	if (handle == NULL)
+	if(handle == NULL)
 	{
-		fprintf(stderr, "Unable to open the USB device: %s\n", strerror(errno));
-		return errno;
+		fprintf(stderr, "Unable to open the USB device\n");
+		niusb6501_free_device_list(&dev, 1);
+		niusb6501_exit();
+		return 1;
 	}
 
 	printf("NI USB-6501 demo - press CTRL-C to quit\n\n");
@@ -197,6 +206,8 @@ int main(int argc, char **argv)
 	}
 
 	niusb6501_close_device(handle);
+	niusb6501_free_device_list(&dev, 1);
+	niusb6501_exit();
 
 	return 0;
 }
